@@ -1,0 +1,130 @@
+{
+  "briefing_title": {
+    "description": "新闻快线标题",
+    "type": "string",
+    "default": "RSS新闻专线",
+    "hint": "显示在简报图片报头和纯文本标题处的自定义名称（默认：RSS新闻专线）。"
+  },
+  "triage_provider_id": {
+    "description": "初筛模型（去噪与事件聚类）",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "负责扫描原始 RSS 列表、二次去噪、跨源合并同一事件并产出候选池。建议选择便宜快速的模型（如 DeepSeek Flash）；留空则回退至主编模型或默认对话模型。"
+  },
+  "editor_provider_id": {
+    "description": "主编模型（终选与中文撰稿）",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "负责审阅候选池、亲自拍板最终入选的重点头条与精炼快讯，并用简洁专业的中文撰稿。建议选择推理与语言能力强的模型（如 Gemini）；留空则回退至初筛模型或默认对话模型。"
+  },
+  "target_sessions": {
+    "description": "推送目标会话列表 (SID / UMO)",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "接收每日简报与 /nw test_push 推送的会话 unified_msg_origin 列表。可直接在此增删，也与群内 /nw sub 和 /nw unsub 指令双向同步。"
+  },
+  "render_mode": {
+    "description": "简报输出形式",
+    "type": "string",
+    "options": [
+      "image",
+      "text"
+    ],
+    "labels": [
+      "杂志长图（推荐，远程渲染失败自动降级纯文本）",
+      "纯文本"
+    ],
+    "default": "image",
+    "hint": "默认调用 AstrBot 内置 html_render 将简报渲染为杂志风长图（封面图与字体均由本机内联防裂图）；渲染异常时自动降级发送纯文本。"
+  },
+  "font_size": {
+    "description": "图片字号",
+    "type": "string",
+    "options": [
+      "small",
+      "medium",
+      "large"
+    ],
+    "labels": [
+      "小（紧凑信息密度）",
+      "中（均衡阅读）",
+      "大（推荐，手机端免放大直读）"
+    ],
+    "default": "large",
+    "hint": "控制杂志长图的全局排版字号，修改后下次查看或推送会自动按新字号重新出图。"
+  },
+  "daily_push_time": {
+    "description": "每日定时推送时间 (HH:MM)",
+    "type": "string",
+    "default": "08:30",
+    "hint": "24 小时制本地时间（按下方时区计算），例如 08:30。留空则关闭每日自动定时推送，仅保留手动指令触发。"
+  },
+  "headline_count": {
+    "description": "重点头条条数 (A)",
+    "type": "int",
+    "default": 3,
+    "hint": "每期简报重点深度导读的条数（范围 1~8，默认 3）。"
+  },
+  "brief_count": {
+    "description": "精炼快讯条数 (B)",
+    "type": "int",
+    "default": 7,
+    "hint": "每期简报精炼快讯的条数（范围 0~20，默认 7）。"
+  },
+  "candidate_pool_limit": {
+    "description": "初筛候选池上限",
+    "type": "int",
+    "default": 30,
+    "hint": "初筛模型送给主编模型终审的事件簇数量上限（范围 4~60，默认 30）。实际送审数量为 min(2 * (A + B), 本上限)。"
+  },
+  "rss_sources": {
+    "description": "RSS 订阅源列表",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [
+      "TechPowerUp|https://www.techpowerup.com/rss/news",
+      "Tom's Hardware|https://www.tomshardware.com/feeds.xml",
+      "Wccftech|https://wccftech.com/feed/|proxy",
+      "KitGuru|https://www.kitguru.net/feed/",
+      "Guru3D|https://www.guru3d.com/rss.xml"
+    ],
+    "hint": "可自由增删任意领域的 RSS/Atom 订阅源（预置的 5 个示例源可直接删除替换）。每条支持格式：「站点名|RSS链接」（直连）、「站点名|RSS链接|proxy」（走下方代理）或直接填「RSS链接」（自动取域名作名称）。"
+  },
+  "proxy_url": {
+    "description": "RSS 代理地址",
+    "type": "string",
+    "default": "",
+    "hint": "供上方标注了 |proxy 的信源使用的 HTTP/SOCKS 代理地址。留空则所有信源均走直连。"
+  },
+  "poll_interval_hours": {
+    "description": "RSS 增量轮询间隔（小时）",
+    "type": "int",
+    "default": 4,
+    "hint": "后台静默增量抓写入库的周期（范围 1~24，默认 4 小时）。"
+  },
+  "lookback_hours": {
+    "description": "简报回溯时间窗口（小时）",
+    "type": "int",
+    "default": 24,
+    "hint": "生成简报时从本地文章池提取过去多少小时内的新闻（范围 6~72，默认 24）。"
+  },
+  "max_total_items_for_llm": {
+    "description": "送入初筛模型的文章数上限",
+    "type": "int",
+    "default": 60,
+    "hint": "单次送入初筛模型的规则过检文章上限（范围 10~150，默认 60），防止突发新闻爆 Token。"
+  },
+  "timezone": {
+    "description": "时区",
+    "type": "string",
+    "default": "Asia/Shanghai",
+    "hint": "用于计算简报日期与每日定时推送时间（IANA 时区名，例如 Asia/Shanghai）。"
+  }
+}

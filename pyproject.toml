@@ -1,0 +1,30 @@
+[project]
+name = "astrbot-plugin-newswire"
+version = "1.0.0"
+description = "AstrBot plugin for daily RSS newswire curation (RSS新闻专线)"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27.0",
+    "lxml>=5.0.0",
+    "beautifulsoup4>=4.12.0",
+    "aiosqlite>=0.20.0",
+    "apscheduler>=3.10.4",
+    "pydantic>=2.7.0",
+    "pillow>=10.0.0",
+    "jinja2>=3.1.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501"]

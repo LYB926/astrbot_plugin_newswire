@@ -1,0 +1,8 @@
+name: astrbot_plugin_newswire
+display_name: RSS新闻专线
+short_desc: 每日 RSS 资讯简报（双模型筛选撰稿 + 杂志长图定时推送）。
+desc: 定时抓取自定义或内置 RSS/Atom 订阅源，经初筛模型去噪聚类、主编模型精选撰稿后渲染为杂志风长图并按时推送。
+version: v1.0.0
+author: ke
+repo: "https://github.com/LYB926/astrbot_plugin_newswire"
+astrbot_version: ">=4.26,<5"
