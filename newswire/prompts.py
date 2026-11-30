@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 
-from .models import HARDWARE_CATEGORIES, FusedCluster, StoredArticle
+from .models import HARDWARE_CATEGORIES, BriefingRecord, FusedCluster, StoredArticle
 from .sources import SourceSpec, get_source_name
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -53,16 +53,54 @@ def extract_json_object(raw_text: str) -> str:
     return cleaned[start:]
 
 
+def _format_recent_briefing_lines(
+    recent_briefings: list[BriefingRecord] | None,
+    *,
+    max_items: int = 45,
+) -> str:
+    """Format prior published headlines/briefs as compact lines for cross-day semantic dedup."""
+    if not recent_briefings:
+        return ""
+    lines: list[str] = []
+    for rec in recent_briefings:
+        doc = rec.document
+        date_str = rec.edition_date
+        for item in (*doc.headlines, *doc.briefs):
+            if len(lines) >= max_items:
+                break
+            title = item.title.strip()
+            if not title:
+                continue
+            summary = item.summary.strip().replace("\n", " ")
+            if len(summary) > 80:
+                summary = summary[:79].rstrip() + "…"
+            line = f"- {date_str} | {title} — {summary}" if summary else f"- {date_str} | {title}"
+            lines.append(line)
+        if len(lines) >= max_items:
+            break
+    return "\n".join(lines)
+
+
 def build_triage_prompts(
     articles: list[StoredArticle],
     *,
     target_candidates: int,
     source_map: Mapping[str, SourceSpec] | None = None,
     briefing_title: str = "RSS新闻专线",
+    recent_briefings: list[BriefingRecord] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for Pass A (初筛模型)."""
     title = briefing_title.strip() or "RSS新闻专线"
     categories_str = "、".join(HARDWARE_CATEGORIES)
+    recent_block = _format_recent_briefing_lines(recent_briefings)
+    cross_day_rule = (
+        "6. 跨日语义去重：用户消息中提供了近 72 小时已播报的往期简报条目。"
+        "如果某条候选新闻只是其他媒体晚了一两天滞后跟进同一事件、同一份研报或同一爆料，且没有实质性新进展，"
+        "必须直接淘汰并将其 id 放入 dropped_article_ids；仅当出现明确的新后续（如官方正式回应、实测数据、价格反转、补丁上线）时才允许保留，"
+        "并在 topic/reason 中明确标注“后续/新进展”。\n"
+        if recent_block
+        else ""
+    )
     system_prompt = (
         f"你是『{title}』的初筛编辑（Pass A）。"
         "你的职责是从多源 RSS 资讯条目中剔除噪音、将报道同一事件的条目合并为事件簇，"
@@ -75,7 +113,9 @@ def build_triage_prompts(
         f"3. 板块分类（category）：给出简洁的中文分类标签（2~8 字）；若内容属于 PC 硬件与半导体领域，优先从以下标签选择：{categories_str}。\n"
         f"4. 宽进严出：按关注度 score（1~10 整数）从高到低排序，最多保留前 {target_candidates} 个候选事件簇"
         "（不要为了凑数保留明显噪音，但也不要过早删掉有价值的资讯）。\n"
-        "5. 只输出合法 JSON，不要输出任何解释或额外文字。JSON 结构如下：\n"
+        "5. 只输出合法 JSON，不要输出任何解释或额外文字。\n"
+        f"{cross_day_rule}"
+        "JSON 结构如下：\n"
         '{\n'
         '  "clusters": [\n'
         '    {\n'
@@ -109,7 +149,13 @@ def build_triage_prompts(
             }
         )
 
+    history_prefix = (
+        f"近 72 小时已播报往期简报条目（跨日去重参考，同事件滞后跟进无新进展请直接丢弃）：\n{recent_block}\n\n"
+        if recent_block
+        else ""
+    )
     user_prompt = (
+        f"{history_prefix}"
         f"以下是待初筛的 {len(cards)} 条候选新闻卡片，请按要求去噪、聚类并保留最多 {target_candidates} 个候选事件簇：\n"
         + json.dumps(cards, ensure_ascii=False)
     )
@@ -123,16 +169,25 @@ def build_editor_prompts(
     headline_count: int,
     brief_count: int,
     briefing_title: str = "RSS新闻专线",
+    recent_briefings: list[BriefingRecord] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for Pass B (主编模型)."""
     title = briefing_title.strip() or "RSS新闻专线"
     categories_str = "、".join(HARDWARE_CATEGORIES)
+    recent_block = _format_recent_briefing_lines(recent_briefings)
+    cross_day_editor_note = (
+        "同时务必对照「近 72 小时已播报往期简报」做二次把关：若某个候选簇只是其他媒体滞后报道往期已发过的同一事件且无实质新进展，"
+        "坚决淘汰不要再选；若确属重大后续新进展，必须在标题和导读中突出“最新进展”，避免复读往期内容。\n"
+        if recent_block
+        else ""
+    )
     system_prompt = (
         f"你是『{title}』的总编兼主笔（Pass B），负责将多源 RSS 候选资讯精选并撰写为专业、易读的每日中文简报。\n\n"
         "你会收到一批经过初筛模型去重聚类的候选事件簇（数量多于最终发稿量）。你的任务分为两步：\n"
         f"【第一步 · 终审选题】亲自从候选事件簇中拍板选出最多 {headline_count} 条最重磅的『重点头条』(headlines)"
         f" 和最多 {brief_count} 条值得关注的『精炼快讯』(briefs)，淘汰其余次要候选。"
         "若合格候选数量不足，按实际条数如实输出，严禁编造或重复同一事件。兼顾各板块的丰富度。\n"
+        f"{cross_day_editor_note}"
         "【第二步 · 专业中文撰稿】\n"
         "1. 语言风格：克制、干练、懂行，拒绝标题党与营销腔，不编造原文中不存在的数据或结论。\n"
         "2. 关键事实必须保留：型号、版本号、核心参数、规模数字、金额/价格、发布时间等硬核信息不可丢失。\n"
@@ -180,8 +235,14 @@ def build_editor_prompts(
             }
         )
 
+    history_block = (
+        f"近 72 小时已播报往期简报条目（跨日防重复参考）：\n{recent_block}\n\n"
+        if recent_block
+        else ""
+    )
     user_prompt = (
         f"简报日期：{edition_date}。\n"
+        f"{history_block}"
         f"以下是初筛提供的 {len(payload)} 个候选事件簇，请你作为主编最终选出最多 {headline_count} 条重点头条"
         f"与最多 {brief_count} 条精炼快讯并输出中文简报 JSON：\n"
         + json.dumps(payload, ensure_ascii=False)

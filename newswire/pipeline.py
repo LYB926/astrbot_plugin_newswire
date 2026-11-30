@@ -409,6 +409,10 @@ class NewswirePipeline:
 
         triage_provider, editor_provider = config.resolve_providers(fallback_provider_id)
         target_candidates = config.candidate_target_count
+        recent_briefings = await self.storage.list_recent_briefings(
+            since_ts=exclude_briefed_since_ts,
+            exclude_edition_date=edition_date,
+        )
 
         # Stage 3A: 初筛模型 (Pass A)
         triage_sys, triage_user = build_triage_prompts(
@@ -416,6 +420,7 @@ class NewswirePipeline:
             target_candidates=target_candidates,
             source_map=active_source_map,
             briefing_title=config.briefing_title,
+            recent_briefings=recent_briefings,
         )
         triage_result = await self._call_structured_json(
             llm,
@@ -448,6 +453,7 @@ class NewswirePipeline:
             headline_count=config.headline_count,
             brief_count=config.brief_count,
             briefing_title=config.briefing_title,
+            recent_briefings=recent_briefings,
         )
         raw_doc = await self._call_structured_json(
             llm,

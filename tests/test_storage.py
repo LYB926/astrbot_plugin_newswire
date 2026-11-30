@@ -154,3 +154,85 @@ async def test_storage_72h_cross_day_dedup_and_deliveries(tmp_path: Path) -> Non
         assert await storage.get_latest_briefing() is None
     finally:
         await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_list_recent_briefings_returns_latest_per_prior_day(tmp_path: Path) -> None:
+    storage = NewswireStorage(tmp_path / "recent.db")
+    await storage.initialize()
+    try:
+        base_ts = 1_800_000_000
+
+        def _doc(date_str: str, title: str) -> BriefingDocument:
+            return BriefingDocument(
+                edition_date=date_str,
+                overview=f"{date_str} 主线",
+                headlines=[
+                    HeadlineItem(
+                        cluster_id=1,
+                        category="存储与内存",
+                        title=title,
+                        summary=f"{title} 详细说明",
+                    )
+                ],
+            )
+
+        # Older than 72h -> should be excluded by since_ts
+        await storage.save_briefing(
+            edition_date="2026-11-25",
+            created_ts=base_ts - 96 * 3600,
+            status="ready",
+            scanned_count=10,
+            passed_count=5,
+            document=_doc("2026-11-25", "旧闻不应出现"),
+            briefed_article_ids=[],
+        )
+        # 2 days ago
+        await storage.save_briefing(
+            edition_date="2026-11-28",
+            created_ts=base_ts - 48 * 3600,
+            status="ready",
+            scanned_count=10,
+            passed_count=5,
+            document=_doc("2026-11-28", "前天新闻"),
+            briefed_article_ids=[],
+        )
+        # Yesterday: two same-day reruns; only the latest should be returned
+        await storage.save_briefing(
+            edition_date="2026-11-29",
+            created_ts=base_ts - 24 * 3600,
+            status="ready",
+            scanned_count=10,
+            passed_count=5,
+            document=_doc("2026-11-29", "昨天第一版"),
+            briefed_article_ids=[],
+        )
+        await storage.save_briefing(
+            edition_date="2026-11-29",
+            created_ts=base_ts - 23 * 3600,
+            status="ready",
+            scanned_count=10,
+            passed_count=5,
+            document=_doc("2026-11-29", "TrendForce：内存价格预计2028年回落"),
+            briefed_article_ids=[],
+        )
+        # Today -> excluded when exclude_edition_date='2026-11-30'
+        await storage.save_briefing(
+            edition_date="2026-11-30",
+            created_ts=base_ts,
+            status="ready",
+            scanned_count=10,
+            passed_count=5,
+            document=_doc("2026-11-30", "今天第一版"),
+            briefed_article_ids=[],
+        )
+
+        recent = await storage.list_recent_briefings(
+            since_ts=base_ts - 72 * 3600,
+            exclude_edition_date="2026-11-30",
+        )
+        assert [r.edition_date for r in recent] == ["2026-11-29", "2026-11-28"]
+        assert recent[0].document.headlines[0].title == "TrendForce：内存价格预计2028年回落"
+        assert recent[1].document.headlines[0].title == "前天新闻"
+    finally:
+        await storage.close()

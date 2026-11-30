@@ -189,42 +189,43 @@ class _FakeDualModelLLM:
             noctua_ids = [aid for title, aid in by_title.items() if "Noctua" in title]
             kioxia_ids = [aid for title, aid in by_title.items() if "Kioxia" in title]
 
+            raw_clusters = [
+                {
+                    "cluster_id": 1,
+                    "topic": "AMD RDNA 5 GFX13 登陆 Linux 7.5 内核",
+                    "category": "GPU / 显卡",
+                    "score": 9,
+                    "article_ids": rdna_ids,
+                    "reason": "三家外媒同步报道 RDNA 5 早期驱动合并",
+                },
+                {
+                    "cluster_id": 2,
+                    "topic": "RTX 5080 SUPER 24GB 曝光",
+                    "category": "GPU / 显卡",
+                    "score": 8,
+                    "article_ids": rtx_ids,
+                    "reason": "单颗 3GB GDDR7 带来 24GB 显存",
+                },
+                {
+                    "cluster_id": 3,
+                    "topic": "Noctua NH-D15 G2 黑化版发布",
+                    "category": "主板与装机",
+                    "score": 7,
+                    "article_ids": noctua_ids,
+                    "reason": "旗舰双塔风冷新品定价 159.9 美元",
+                },
+                {
+                    "cluster_id": 4,
+                    "topic": "铠侠 PCIe 5.0 Exceria Pro G2 固态发布",
+                    "category": "存储与内存",
+                    "score": 7,
+                    "article_ids": kioxia_ids,
+                    "reason": "14500 MB/s 顺序读取",
+                },
+            ]
             return json.dumps(
                 {
-                    "clusters": [
-                        {
-                            "cluster_id": 1,
-                            "topic": "AMD RDNA 5 GFX13 登陆 Linux 7.5 内核",
-                            "category": "GPU / 显卡",
-                            "score": 9,
-                            "article_ids": rdna_ids,
-                            "reason": "三家外媒同步报道 RDNA 5 早期驱动合并",
-                        },
-                        {
-                            "cluster_id": 2,
-                            "topic": "RTX 5080 SUPER 24GB 曝光",
-                            "category": "GPU / 显卡",
-                            "score": 8,
-                            "article_ids": rtx_ids,
-                            "reason": "单颗 3GB GDDR7 带来 24GB 显存",
-                        },
-                        {
-                            "cluster_id": 3,
-                            "topic": "Noctua NH-D15 G2 黑化版发布",
-                            "category": "主板与装机",
-                            "score": 7,
-                            "article_ids": noctua_ids,
-                            "reason": "旗舰双塔风冷新品定价 159.9 美元",
-                        },
-                        {
-                            "cluster_id": 4,
-                            "topic": "铠侠 PCIe 5.0 Exceria Pro G2 固态发布",
-                            "category": "存储与内存",
-                            "score": 7,
-                            "article_ids": kioxia_ids,
-                            "reason": "14500 MB/s 顺序读取",
-                        },
-                    ],
+                    "clusters": [c for c in raw_clusters if c["article_ids"]],
                     "dropped_article_ids": [],
                 },
                 ensure_ascii=False,
@@ -399,6 +400,47 @@ async def test_full_pipeline_dual_model_proxy_isolation_and_hydration(tmp_path: 
         assert forced_record.id > record.id
         assert len(forced_record.document.headlines) == 1
         assert len(llm.calls) == llm_calls_before + 2
+        # Same-day force rerun must NOT inject today's own edition as "prior" dedup history
+        assert "近 72 小时已播报往期简报条目" not in (llm.calls[-2]["prompt"] or "")
+
+        # Next-day build injects prior day's briefing into BOTH Pass A and Pass B prompts
+        from newswire.models import RawArticle
+
+        next_day_ts = NOW_TS + 24 * 3600
+        await storage.upsert_articles(
+            [
+                (
+                    RawArticle(
+                        source_key="tomshardware",
+                        dedup_key="tomshardware:rdna5-followup",
+                        canonical_url="https://www.tomshardware.com/news/rdna5-late-coverage",
+                        title="AMD RDNA 5 GFX13 Spotted in Linux 7.5 Kernel",
+                        published_ts=next_day_ts - 1800,
+                        fetched_ts=next_day_ts - 1800,
+                        tags=["GPUs"],
+                        summary_text="Late follow-up coverage of the same RDNA 5 patch.",
+                        content_text="Late follow-up coverage of the same RDNA 5 patch.",
+                    ),
+                    "passed_rule",
+                    None,
+                )
+            ]
+        )
+        next_day_record, _, next_day_notice = await pipeline.build_briefing(
+            cfg,
+            llm,
+            force=False,
+            poll_first=False,
+            now_ts=next_day_ts,
+        )
+        assert next_day_notice is None
+        assert next_day_record is not None
+        triage_call = llm.calls[-2]
+        editor_call = llm.calls[-1]
+        assert "跨日语义去重" in (triage_call["system_prompt"] or "")
+        assert "AMD RDNA 5 (GFX13) 补丁登陆 Linux 7.5 内核" in (triage_call["prompt"] or "")
+        assert "近 72 小时已播报往期简报" in (editor_call["system_prompt"] or "")
+        assert "AMD RDNA 5 (GFX13) 补丁登陆 Linux 7.5 内核" in (editor_call["prompt"] or "")
     finally:
         await storage.close()
 

@@ -406,6 +406,42 @@ class NewswireStorage:
         await cur.close()
         return self._row_to_briefing(row) if row else None
 
+    async def list_recent_briefings(
+        self,
+        *,
+        since_ts: int,
+        exclude_edition_date: str | None = None,
+        limit: int = 5,
+    ) -> list[BriefingRecord]:
+        """Return the latest ready briefing per prior edition_date within ``since_ts``."""
+        params: list = [since_ts]
+        exclude_clause = ""
+        if exclude_edition_date:
+            exclude_clause = "AND edition_date != ?"
+            params.append(exclude_edition_date)
+        params.append(limit)
+
+        cur = await self.conn.execute(
+            f"""
+            SELECT b.*
+            FROM briefings b
+            INNER JOIN (
+                SELECT edition_date, MAX(id) AS max_id
+                FROM briefings
+                WHERE status = 'ready'
+                  AND created_ts >= ?
+                  {exclude_clause}
+                GROUP BY edition_date
+            ) latest ON b.id = latest.max_id
+            ORDER BY b.edition_date DESC, b.id DESC
+            LIMIT ?
+            """,
+            params,
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_briefing(row) for row in rows]
+
     async def update_rendered_path(
         self,
         briefing_id: int,
