@@ -105,11 +105,10 @@ def format_status_report(
     tz = config.tzinfo
     total_recent, passed_recent, filtered_recent = recent_counts
 
+    triage_desc = " → ".join(config.triage_provider_ids) or "默认回退"
+    editor_desc = " → ".join(config.editor_provider_ids) or "默认回退"
     lines = [f"📊 {config.briefing_title} 运行状态"]
-    lines.append(
-        f"模型配置：初筛={config.triage_provider_id or '默认回退'} | "
-        f"主编={config.editor_provider_id or '默认回退'}"
-    )
+    lines.append(f"模型配置：初筛={triage_desc} | 主编={editor_desc}")
     font_label = {"small": "小", "medium": "中", "large": "大"}.get(config.font_size, "大")
     render_desc = f"杂志长图(字号:{font_label})" if config.render_mode == "image" else "纯文本"
     lines.append(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Protocol, TypeVar
 
@@ -320,39 +320,78 @@ class NewswirePipeline:
         self,
         llm: LLMCaller,
         *,
-        provider_id: str | None,
+        provider_ids: Sequence[str | None],
         system_prompt: str,
         prompt: str,
         schema_cls: type[_ModelT],
         stage_label: str,
-    ) -> _ModelT:
-        last_error = ""
-        current_prompt = prompt
+    ) -> tuple[_ModelT, str | None]:
+        candidates_to_try: list[str | None] = list(provider_ids) or [None]
+        failures: list[tuple[str, Exception]] = []
 
-        for attempt in range(2):
-            raw_output = await llm.generate(
-                provider_id=provider_id,
-                system_prompt=system_prompt,
-                prompt=current_prompt,
-            )
-            json_str = extract_json_object(raw_output)
-            try:
-                return schema_cls.model_validate_json(json_str)
-            except (ValidationError, ValueError) as exc:
-                last_error = str(exc)
+        for idx, provider_id in enumerate(candidates_to_try):
+            provider_label = provider_id or "default"
+            last_validation_error = ""
+            current_prompt = prompt
+            stage_exc: Exception | None = None
+
+            for attempt in range(2):
+                try:
+                    raw_output = await llm.generate(
+                        provider_id=provider_id,
+                        system_prompt=system_prompt,
+                        prompt=current_prompt,
+                    )
+                except Exception as exc:
+                    stage_exc = exc
+                    break
+
+                json_str = extract_json_object(raw_output)
+                try:
+                    return schema_cls.model_validate_json(json_str), provider_id
+                except (ValidationError, ValueError) as exc:
+                    last_validation_error = str(exc)
+                    logger.warning(
+                        "[newswire] %s 模型 %s JSON validation failed (attempt %d/2): %s",
+                        stage_label,
+                        provider_label,
+                        attempt + 1,
+                        last_validation_error[:300],
+                    )
+                    current_prompt = (
+                        f"{prompt}\n\n"
+                        f"【重要修正】你上一次的输出未能通过 JSON 校验，错误如下：\n{last_validation_error[:600]}\n"
+                        "请严格仅输出符合 Schema 的纯 JSON 对象，不要包含 Markdown 解释文字。"
+                    )
+
+            if stage_exc is None:
+                stage_exc = ValueError(
+                    f"{stage_label} 输出未能通过 JSON 校验: {last_validation_error[:400]}"
+                )
+            failures.append((provider_label, stage_exc))
+
+            if idx + 1 < len(candidates_to_try):
+                next_label = candidates_to_try[idx + 1] or "default"
                 logger.warning(
-                    "[newswire] %s JSON validation failed (attempt %d/2): %s",
+                    "[newswire] %s 模型 %s 调用失败 (%s)，自动回退至 %s (%d/%d)",
                     stage_label,
-                    attempt + 1,
-                    last_error[:300],
-                )
-                current_prompt = (
-                    f"{prompt}\n\n"
-                    f"【重要修正】你上一次的输出未能通过 JSON 校验，错误如下：\n{last_error[:600]}\n"
-                    "请严格仅输出符合 Schema 的纯 JSON 对象，不要包含 Markdown 解释文字。"
+                    provider_label,
+                    str(stage_exc)[:300],
+                    next_label,
+                    idx + 2,
+                    len(candidates_to_try),
                 )
 
-        raise ValueError(f"{stage_label} 输出未能通过 JSON 校验: {last_error[:400]}")
+        if len(failures) == 1:
+            raise failures[0][1]
+
+        details = " | ".join(
+            f"[{i}] {label}: {str(exc)[:220]}"
+            for i, (label, exc) in enumerate(failures, 1)
+        )
+        raise RuntimeError(
+            f"{stage_label} 全部候选模型均调用失败（共 {len(failures)} 个）：{details}"
+        )
 
     async def build_briefing(
         self,
@@ -407,7 +446,7 @@ class NewswirePipeline:
                 f"过去 {config.lookback_hours} 小时内暂无未播报的合格新闻（扫描 {total_recent} 条，规则过检 {passed_recent} 条）。",
             )
 
-        triage_provider, editor_provider = config.resolve_providers(fallback_provider_id)
+        triage_providers, editor_providers = config.resolve_provider_chains(fallback_provider_id)
         target_candidates = config.candidate_target_count
         recent_briefings = await self.storage.list_recent_briefings(
             since_ts=exclude_briefed_since_ts,
@@ -422,9 +461,9 @@ class NewswirePipeline:
             briefing_title=config.briefing_title,
             recent_briefings=recent_briefings,
         )
-        triage_result = await self._call_structured_json(
+        triage_result, used_triage_provider = await self._call_structured_json(
             llm,
-            provider_id=triage_provider,
+            provider_ids=triage_providers,
             system_prompt=triage_sys,
             prompt=triage_user,
             schema_cls=TriageResult,
@@ -455,9 +494,9 @@ class NewswirePipeline:
             briefing_title=config.briefing_title,
             recent_briefings=recent_briefings,
         )
-        raw_doc = await self._call_structured_json(
+        raw_doc, used_editor_provider = await self._call_structured_json(
             llm,
-            provider_id=editor_provider,
+            provider_ids=editor_providers,
             system_prompt=editor_sys,
             prompt=editor_user,
             schema_cls=BriefingDocument,
@@ -470,8 +509,8 @@ class NewswirePipeline:
             edition_date=edition_date,
             headline_count=config.headline_count,
             brief_count=config.brief_count,
-            triage_model=triage_provider or "default",
-            editor_model=editor_provider or "default",
+            triage_model=used_triage_provider or "default",
+            editor_model=used_editor_provider or "default",
         )
         if not hydrated_doc.headlines and not hydrated_doc.briefs:
             return (

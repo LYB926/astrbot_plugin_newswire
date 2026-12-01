@@ -74,7 +74,7 @@ class _AstrBotLLMCaller:
     ) -> str:
         if not provider_id:
             raise RuntimeError(
-                "未找到可用的语言模型提供商，请在插件配置中设置「初筛模型」和「主编模型」。"
+                "未找到可用的语言模型提供商，请在插件配置中设置「初筛模型列表」和「主编模型列表」。"
             )
         response = await self._context.llm_generate(
             chat_provider_id=provider_id,
@@ -97,6 +97,7 @@ class NewswirePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
         super().__init__(context)
         self._raw_config: Any = config if config is not None else {}
+        self._migrate_legacy_provider_keys()
         self._settings = NewswireConfig.from_mapping(self._raw_config)
         self._data_dir = Path(StarTools.get_data_dir("astrbot_plugin_newswire"))
         self._renders_dir = self._data_dir / "renders"
@@ -106,6 +107,40 @@ class NewswirePlugin(Star):
         self._scheduler: NewswireScheduler | None = None
         self._run_lock = asyncio.Lock()
         self._initialized = False
+
+    def _migrate_legacy_provider_keys(self) -> None:
+        """Migrate legacy single-provider keys into ordered provider lists once."""
+        if not (
+            hasattr(self._raw_config, "__contains__")
+            and hasattr(self._raw_config, "__setitem__")
+            and hasattr(self._raw_config, "pop")
+        ):
+            return
+        changed = False
+        for legacy_key, list_key in (
+            ("triage_provider_id", "triage_provider_ids"),
+            ("editor_provider_id", "editor_provider_ids"),
+        ):
+            if legacy_key not in self._raw_config:
+                continue
+            legacy_val = str(self._raw_config.get(legacy_key) or "").strip()
+            existing = self._raw_config.get(list_key)
+            has_entries = bool(
+                existing.strip()
+                if isinstance(existing, str)
+                else (
+                    isinstance(existing, (list, tuple, set))
+                    and any(str(item).strip() for item in existing)
+                )
+            )
+            if not has_entries and legacy_val:
+                self._raw_config[list_key] = [legacy_val]
+            self._raw_config.pop(legacy_key, None)
+            changed = True
+        if changed:
+            save_fn = getattr(self._raw_config, "save_config", None)
+            if callable(save_fn):
+                save_fn()
 
     def _current_config(self) -> NewswireConfig:
         self._settings = NewswireConfig.from_mapping(self._raw_config)
@@ -202,8 +237,19 @@ class NewswirePlugin(Star):
         try:
             covers, font_css = await asyncio.gather(
                 inline_cover_images(record.document, cfg),
-                inline_noto_font_css(record, briefing_title=cfg.briefing_title),
+                inline_noto_font_css(
+                    record,
+                    briefing_title=cfg.briefing_title,
+                    proxy_url=cfg.proxy_url,
+                ),
             )
+            if font_css:
+                logger.info(
+                    "[newswire] 已内联 Noto Sans SC 子集字体 (%.1f KB)",
+                    len(font_css) / 1024,
+                )
+            else:
+                logger.warning("[newswire] Noto Sans SC 子集字体内联失败，本次长图将回退系统字体。")
             tmpl_data = build_render_context(
                 record,
                 covers,
@@ -311,6 +357,13 @@ class NewswirePlugin(Star):
                 if record is None:
                     logger.warning("[newswire] 每日简报未生成: %s", notice)
                     return
+                logger.info(
+                    "[newswire] 简报 #%d (%s) 已就绪: 初筛=%s | 主编=%s",
+                    record.id,
+                    record.edition_date,
+                    record.document.triage_model,
+                    record.document.editor_model,
+                )
                 rendered_text = format_briefing_text(record, briefing_title=cfg.briefing_title)
                 image_path = await self._render_briefing_image(record, cfg, force=False)
 
@@ -431,6 +484,13 @@ class NewswirePlugin(Star):
                 if record is None:
                     yield event.plain_result(f"⚠️ 未生成简报：{notice}")
                     return
+                logger.info(
+                    "[newswire] /nw run 简报 #%d (%s) 已就绪: 初筛=%s | 主编=%s",
+                    record.id,
+                    record.edition_date,
+                    record.document.triage_model,
+                    record.document.editor_model,
+                )
                 image_path = await self._render_briefing_image(record, cfg, force=force)
                 if image_path:
                     yield event.image_result(image_path)
@@ -469,6 +529,13 @@ class NewswirePlugin(Star):
                 if record is None:
                     yield event.plain_result(f"⚠️ 测试推送中止：{notice}")
                     return
+                logger.info(
+                    "[newswire] /nw test_push 简报 #%d (%s) 已就绪: 初筛=%s | 主编=%s",
+                    record.id,
+                    record.edition_date,
+                    record.document.triage_model,
+                    record.document.editor_model,
+                )
                 rendered_text = format_briefing_text(record, briefing_title=cfg.briefing_title)
                 image_path = await self._render_briefing_image(record, cfg, force=force)
 

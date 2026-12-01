@@ -5,19 +5,25 @@
     "default": "RSS新闻专线",
     "hint": "显示在简报图片报头和纯文本标题处的自定义名称（默认：RSS新闻专线）。"
   },
-  "triage_provider_id": {
-    "description": "初筛模型（去噪与事件聚类）",
-    "type": "string",
-    "default": "",
-    "_special": "select_provider",
-    "hint": "负责扫描原始 RSS 列表、二次去噪、跨源合并同一事件并产出候选池。建议选择便宜快速的模型（如 DeepSeek Flash）；留空则回退至主编模型或默认对话模型。"
+  "triage_provider_ids": {
+    "description": "初筛模型列表（按顺序自动回退）",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "_special": "select_providers",
+    "hint": "负责扫描原始 RSS 列表、二次去噪、跨源合并同一事件并产出候选池。按列表顺序优先调用第 1 个模型，遇到报错、风控拦截、超时或格式校验失败时自动向下回退；建议把便宜快速的模型排在前面（如 DeepSeek Flash）。留空则回退至主编模型列表或默认对话模型。"
   },
-  "editor_provider_id": {
-    "description": "主编模型（终选与中文撰稿）",
-    "type": "string",
-    "default": "",
-    "_special": "select_provider",
-    "hint": "负责审阅候选池、亲自拍板最终入选的重点头条与精炼快讯，并用简洁专业的中文撰稿。建议选择推理与语言能力强的模型（如 Gemini）；留空则回退至初筛模型或默认对话模型。"
+  "editor_provider_ids": {
+    "description": "主编模型列表（按顺序自动回退）",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "_special": "select_providers",
+    "hint": "负责审阅候选池、亲自拍板最终入选的重点头条与精炼快讯，并用简洁专业的中文撰稿。按列表顺序优先调用第 1 个模型，遇到风控拦截、限流、超时或格式校验失败时自动向下回退；建议将主推模型排第 1、备选渠道排在后面。留空则回退至初筛模型列表或默认对话模型。"
   },
   "target_sessions": {
     "description": "推送目标会话列表 (SID / UMO)",

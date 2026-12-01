@@ -55,9 +55,34 @@ def test_config_normalization_candidate_budget_and_provider_fallback() -> None:
     # Mutual fallback when only one model is configured
     cfg_one = NewswireConfig.from_mapping({"editor_provider_id": "gemini"})
     assert cfg_one.resolve_providers("default") == ("gemini", "gemini")
+    assert cfg_one.resolve_provider_chains("default") == (["gemini"], ["gemini"])
+
+    # Ordered provider lists deduplicate while preserving priority order
+    cfg_lists = NewswireConfig.from_mapping(
+        {
+            "triage_provider_ids": ["ds-1", " ds-2 ", "ds-1", ""],
+            "editor_provider_ids": ["gem-1", "ds-2"],
+        }
+    )
+    assert cfg_lists.triage_provider_ids == ["ds-1", "ds-2"]
+    assert cfg_lists.editor_provider_ids == ["gem-1", "ds-2"]
+    assert cfg_lists.resolve_provider_chains("default") == (
+        ["ds-1", "ds-2"],
+        ["gem-1", "ds-2"],
+    )
+
+    # Empty Pass A list falls back to Pass B ordered list
+    cfg_only_editor_list = NewswireConfig.from_mapping(
+        {"editor_provider_ids": ["gem-1", "ds-2"]}
+    )
+    assert cfg_only_editor_list.resolve_provider_chains("default") == (
+        ["gem-1", "ds-2"],
+        ["gem-1", "ds-2"],
+    )
 
     cfg_none = NewswireConfig.from_mapping({})
     assert cfg_none.resolve_providers("default") == ("default", "default")
+    assert cfg_none.resolve_provider_chains("default") == (["default"], ["default"])
 
 
 def test_custom_sources_parsing_proxy_and_empty_builtin_override() -> None:
@@ -505,5 +530,147 @@ async def test_custom_rss_source_end_to_end_poll_status_and_fusion(tmp_path: Pat
         )
         assert "Notebookcheck: ✅ HTTP 200" in status_text
         assert "ProxyFeed [代理]: ✅ HTTP 200" in status_text
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_pipeline_provider_fallback_on_api_error_and_json_failure(tmp_path: Path) -> None:
+    storage = NewswireStorage(tmp_path / "fallback.db")
+    await storage.initialize()
+    fetcher, _, _ = _make_mock_fetcher()
+    pipeline = NewswirePipeline(storage, fetcher=fetcher)
+
+    class _FallbackLLM:
+        def __init__(self) -> None:
+            self.calls: list[str | None] = []
+
+        async def generate(
+            self,
+            *,
+            provider_id: str | None,
+            system_prompt: str,
+            prompt: str,
+        ) -> str:
+            self.calls.append(provider_id)
+            if "初筛编辑" in system_prompt:
+                if provider_id == "triage-1":
+                    raise RuntimeError("Error code: 429 - rate limit exceeded")
+                if provider_id == "triage-2":
+                    m_cards = prompt.split("候选事件簇：\n", 1)[1]
+                    cards = json.loads(m_cards)
+                    first_id = cards[0]["id"]
+                    return json.dumps(
+                        {
+                            "clusters": [
+                                {
+                                    "cluster_id": 1,
+                                    "topic": "RDNA 5",
+                                    "category": "GPU / 显卡",
+                                    "score": 9,
+                                    "article_ids": [first_id],
+                                    "reason": "重点硬件更新",
+                                }
+                            ],
+                            "dropped_article_ids": [c["id"] for c in cards[1:]],
+                        },
+                        ensure_ascii=False,
+                    )
+
+            # Pass B: editor-1 triggers sensitive word 500 -> immediate fallback;
+            # editor-2 returns invalid JSON twice -> fallback after 2 validation attempts;
+            # editor-3 succeeds.
+            if provider_id == "editor-1":
+                raise RuntimeError(
+                    "Error code: 500 - {'error': {'message': 'user sensitive words detected: jailbroken'}}"
+                )
+            if provider_id == "editor-2":
+                return "not valid json at all"
+            if provider_id == "editor-3":
+                return json.dumps(
+                    {
+                        "edition_date": "2026-11-27",
+                        "overview": "回退模型成功生成今日硬件简报。",
+                        "headlines": [
+                            {
+                                "cluster_id": 1,
+                                "category": "GPU / 显卡",
+                                "title": "AMD RDNA 5 新进展",
+                                "summary": "备用主编模型完成撰稿。",
+                                "key_specs": ["RDNA 5"],
+                            }
+                        ],
+                        "briefs": [],
+                    },
+                    ensure_ascii=False,
+                )
+            raise AssertionError(f"Unexpected provider_id: {provider_id}")
+
+    cfg = NewswireConfig.from_mapping(
+        {
+            "triage_provider_ids": ["triage-1", "triage-2"],
+            "editor_provider_ids": ["editor-1", "editor-2", "editor-3"],
+            "proxy_url": "http://127.0.0.1:7892",
+        }
+    )
+    llm = _FallbackLLM()
+    try:
+        record, _, notice = await pipeline.build_briefing(
+            cfg,
+            llm,
+            force=False,
+            poll_first=True,
+            now_ts=NOW_TS,
+        )
+        assert notice is None
+        assert record is not None
+        # triage-1 (1 API fail) -> triage-2 (ok)
+        # editor-1 (1 API fail) -> editor-2 (2 JSON fails) -> editor-3 (ok)
+        assert llm.calls == [
+            "triage-1",
+            "triage-2",
+            "editor-1",
+            "editor-2",
+            "editor-2",
+            "editor-3",
+        ]
+        assert record.document.triage_model == "triage-2"
+        assert record.document.editor_model == "editor-3"
+
+        # Status report prints ordered chains with arrows
+        status_text = format_status_report(
+            cfg,
+            await storage.list_source_states(),
+            recent_counts=(5, 5, 0),
+            latest_briefing=record,
+            next_poll_dt=None,
+            next_push_dt=None,
+        )
+        assert "初筛=triage-1 → triage-2" in status_text
+        assert "主编=editor-1 → editor-2 → editor-3" in status_text
+
+        # When all candidate providers in a stage fail, raise aggregated RuntimeError
+        class _AlwaysFailLLM:
+            async def generate(
+                self,
+                *,
+                provider_id: str | None,
+                system_prompt: str,
+                prompt: str,
+            ) -> str:
+                raise RuntimeError(f"boom from {provider_id}")
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await pipeline.build_briefing(
+                cfg,
+                _AlwaysFailLLM(),
+                force=True,
+                poll_first=False,
+                now_ts=NOW_TS,
+            )
+        err_text = str(exc_info.value)
+        assert "全部候选模型均调用失败" in err_text
+        assert "triage-1" in err_text
+        assert "triage-2" in err_text
     finally:
         await storage.close()

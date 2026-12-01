@@ -256,3 +256,109 @@ async def test_inline_noto_font_css_and_image_file_validation(tmp_path: Path) ->
     good_jpg = tmp_path / "good.jpg"
     good_jpg.write_bytes(_make_png_bytes(16, 16, mode="RGB"))
     assert is_valid_image_file(good_jpg) is True
+
+
+@pytest.mark.asyncio
+async def test_inline_noto_font_css_google_variable_dedup_and_proxy_fallback() -> None:
+    fake_woff2 = b"wOF2\x00\x01\x00\x00variable-noto-subset"
+    broken_woff1 = b"wOFF\x00\x01\x00\x00broken-mirror-stub"
+    variable_css = """
+    @font-face {
+      font-family: 'Noto Sans SC';
+      font-style: normal;
+      font-weight: 400;
+      src: url(https://fonts.gstatic.com/l/font?kit=var123) format('woff2');
+    }
+    @font-face {
+      font-family: 'Noto Sans SC';
+      font-style: normal;
+      font-weight: 700;
+      src: url(https://fonts.gstatic.com/l/font?kit=var123) format('woff2');
+    }
+    """
+
+    doc = BriefingDocument(
+        edition_date="2026-12-01",
+        overview="可变字体去重与代理回退测试",
+        headlines=[
+            HeadlineItem(cluster_id=1, category="GPU / 显卡", title="测试", summary="内容")
+        ],
+    )
+    rec = BriefingRecord(
+        id=2,
+        edition_date="2026-12-01",
+        created_ts=1_800_000_000,
+        status="ready",
+        scanned_count=10,
+        passed_count=5,
+        item_count=1,
+        document=doc,
+    )
+
+    # Case 1: Google Fonts direct succeeds and deduplicates shared variable font URL
+    font_downloads: list[str] = []
+
+    def google_ok_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "fonts.googleapis.com/css2" in url:
+            return httpx.Response(200, text=variable_css)
+        if "fonts.gstatic.com/l/font" in url:
+            font_downloads.append(url)
+            return httpx.Response(200, content=fake_woff2)
+        return httpx.Response(404)
+
+    direct_ok = httpx.AsyncClient(transport=httpx.MockTransport(google_ok_handler))
+    try:
+        css = await inline_noto_font_css(rec, briefing_title="硬件电讯社", client=direct_ok)
+    finally:
+        await direct_ok.aclose()
+
+    assert len(font_downloads) == 1
+    assert css.count("@font-face") == 1
+    assert "font-weight: 400 700;" in css
+    assert "data:font/woff2;base64," in css
+
+    # Case 2: Direct Google blocked & loli mirror returns broken wOFF -> proxy Google succeeds
+    def direct_broken_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "fonts.googleapis.com" in url:
+            raise httpx.ConnectTimeout("blocked")
+        if "fonts.loli.net/css2" in url:
+            return httpx.Response(200, text=variable_css.replace("fonts.gstatic.com", "gstatic.loli.net"))
+        if "gstatic.loli.net" in url:
+            return httpx.Response(200, content=broken_woff1)
+        return httpx.Response(404)
+
+    proxy_hits: list[str] = []
+
+    def proxy_ok_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        proxy_hits.append(url)
+        if "fonts.googleapis.com/css2" in url:
+            return httpx.Response(200, text=variable_css)
+        if "fonts.gstatic.com/l/font" in url:
+            return httpx.Response(200, content=fake_woff2)
+        return httpx.Response(404)
+
+    direct_bad = httpx.AsyncClient(transport=httpx.MockTransport(direct_broken_handler))
+    proxy_ok = httpx.AsyncClient(transport=httpx.MockTransport(proxy_ok_handler))
+    try:
+        css_proxy = await inline_noto_font_css(
+            rec,
+            briefing_title="硬件电讯社",
+            client=direct_bad,
+            proxy_client=proxy_ok,
+        )
+        # Without proxy, broken loli wOFF stub is rejected and returns ""
+        css_no_proxy = await inline_noto_font_css(
+            rec,
+            briefing_title="硬件电讯社",
+            client=direct_bad,
+        )
+    finally:
+        await direct_bad.aclose()
+        await proxy_ok.aclose()
+
+    assert "font-weight: 400 700;" in css_proxy
+    assert any("fonts.googleapis.com/css2" in u for u in proxy_hits)
+    assert css_no_proxy == ""

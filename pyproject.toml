@@ -1,6 +1,6 @@
 [project]
 name = "astrbot-plugin-newswire"
-version = "1.1.0b1"
+version = "1.1.1b1"
 description = "AstrBot plugin for daily RSS newswire curation (RSS新闻专线)"
 requires-python = ">=3.12"
 dependencies = [

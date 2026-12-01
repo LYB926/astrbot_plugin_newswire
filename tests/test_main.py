@@ -191,8 +191,8 @@ async def test_plugin_lifecycle_image_render_fallback_and_commands(
     ctx = _FakeContext()
     cfg = _FakeConfig(
         {
-            "triage_provider_id": "deepseek/deepseek-v4-flash",
-            "editor_provider_id": "weekly_gemini/gemini-3.8-flash",
+            "triage_provider_ids": ["deepseek/deepseek-v4-flash", "backup/triage"],
+            "editor_provider_ids": ["weekly_gemini/gemini-3.8-flash", "deepseek/deepseek-v4-flash"],
             "target_sessions": [],
             "render_mode": "image",
             "daily_push_time": "08:30",
@@ -213,10 +213,10 @@ async def test_plugin_lifecycle_image_render_fallback_and_commands(
         assert "已在推送列表中" in out_sub_dup[0]
         assert cfg.save_count == 1
 
-        # 2. /nw status shows models and render mode
+        # 2. /nw status shows ordered fallback model chains and render mode
         out_status = await _collect(plugin.cmd_status(ev_group))
-        assert "初筛=deepseek/deepseek-v4-flash" in out_status[0]
-        assert "主编=weekly_gemini/gemini-3.8-flash" in out_status[0]
+        assert "初筛=deepseek/deepseek-v4-flash → backup/triage" in out_status[0]
+        assert "主编=weekly_gemini/gemini-3.8-flash → deepseek/deepseek-v4-flash" in out_status[0]
         assert "输出=杂志长图(字号:大)" in out_status[0]
         assert "共 1 个目标会话" in out_status[0]
 
@@ -352,3 +352,34 @@ async def test_plugin_lifecycle_image_render_fallback_and_commands(
             sched.shutdown()
     finally:
         await plugin.terminate()
+
+
+def test_plugin_migrates_legacy_single_provider_keys_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _install_fake_astrbot(monkeypatch, tmp_path / "data_migrate")
+    plugin_mod = importlib.import_module("main")
+
+    ctx = _FakeContext()
+    # Simulates AstrBot merging new schema defaults ([]) alongside legacy keys
+    cfg = _FakeConfig(
+        {
+            "triage_provider_id": "command-code/deepseek/deepseek-v4.1-flash",
+            "editor_provider_id": "weekly_gemini/gemini-3.8-flash",
+            "triage_provider_ids": [],
+            "editor_provider_ids": [],
+        }
+    )
+    plugin = plugin_mod.NewswirePlugin(ctx, cfg)
+    assert cfg["triage_provider_ids"] == ["command-code/deepseek/deepseek-v4.1-flash"]
+    assert cfg["editor_provider_ids"] == ["weekly_gemini/gemini-3.8-flash"]
+    assert "triage_provider_id" not in cfg
+    assert "editor_provider_id" not in cfg
+    assert cfg.save_count == 1
+    assert plugin._current_config().triage_provider_ids == [
+        "command-code/deepseek/deepseek-v4.1-flash"
+    ]
+    assert plugin._current_config().editor_provider_ids == [
+        "weekly_gemini/gemini-3.8-flash"
+    ]

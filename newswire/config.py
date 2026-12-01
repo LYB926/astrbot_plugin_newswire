@@ -51,8 +51,8 @@ class NewswireConfig(BaseModel):
     """Normalized runtime settings loaded from AstrBotConfig."""
 
     briefing_title: str = DEFAULT_BRIEFING_TITLE
-    triage_provider_id: str = ""
-    editor_provider_id: str = ""
+    triage_provider_ids: list[str] = Field(default_factory=list)
+    editor_provider_ids: list[str] = Field(default_factory=list)
     target_sessions: list[str] = Field(default_factory=list)
     render_mode: str = "image"
     font_size: str = "large"
@@ -73,7 +73,15 @@ class NewswireConfig(BaseModel):
         text = str(v).strip() if v is not None else ""
         return text or DEFAULT_BRIEFING_TITLE
 
-    @field_validator("triage_provider_id", "editor_provider_id", "proxy_url", mode="before")
+    @field_validator("triage_provider_ids", "editor_provider_ids", mode="before")
+    @classmethod
+    def _clean_provider_ids(cls, v: Any) -> list[str]:
+        if isinstance(v, str):
+            text = v.strip()
+            return [text] if text else []
+        return _dedup_strings(v)
+
+    @field_validator("proxy_url", mode="before")
     @classmethod
     def _clean_str(cls, v: Any) -> str:
         return str(v).strip() if v is not None else ""
@@ -158,6 +166,19 @@ class NewswireConfig(BaseModel):
         if not raw:
             return cls()
         data = {k: raw[k] for k in cls.model_fields if k in raw}
+        # Migrate legacy single-provider keys when the ordered list keys are absent/empty
+        for legacy_key, list_key in (
+            ("triage_provider_id", "triage_provider_ids"),
+            ("editor_provider_id", "editor_provider_ids"),
+        ):
+            existing = data.get(list_key)
+            has_entries = bool(
+                existing.strip() if isinstance(existing, str) else _dedup_strings(existing)
+            )
+            if not has_entries and legacy_key in raw:
+                legacy_val = str(raw.get(legacy_key) or "").strip()
+                if legacy_val:
+                    data[list_key] = [legacy_val]
         # Migrate legacy enabled_sources/proxied_sources/custom_sources if rss_sources is absent
         if "rss_sources" not in data and (
             "enabled_sources" in raw or "custom_sources" in raw or "proxied_sources" in raw
@@ -243,11 +264,40 @@ class NewswireConfig(BaseModel):
         spec = self.active_source_map().get(source_key)
         return bool(spec and spec.use_proxy)
 
+    @property
+    def triage_provider_id(self) -> str:
+        """Primary Pass A provider ID (first entry in triage_provider_ids)."""
+        return self.triage_provider_ids[0] if self.triage_provider_ids else ""
+
+    @property
+    def editor_provider_id(self) -> str:
+        """Primary Pass B provider ID (first entry in editor_provider_ids)."""
+        return self.editor_provider_ids[0] if self.editor_provider_ids else ""
+
+    def resolve_provider_chains(
+        self, fallback_provider_id: str | None = None
+    ) -> tuple[list[str], list[str]]:
+        """Resolve ordered provider fallback chains for (Pass A, Pass B)."""
+        fallback = (fallback_provider_id or "").strip()
+        fallback_list = [fallback] if fallback else []
+        triage = (
+            list(self.triage_provider_ids)
+            or list(self.editor_provider_ids)
+            or list(fallback_list)
+        )
+        editor = (
+            list(self.editor_provider_ids)
+            or list(self.triage_provider_ids)
+            or list(fallback_list)
+        )
+        return triage, editor
+
     def resolve_providers(
         self, fallback_provider_id: str | None = None
     ) -> tuple[str | None, str | None]:
-        """Resolve (triage_provider_id, editor_provider_id) with mutual fallback."""
-        fallback = (fallback_provider_id or "").strip() or None
-        triage = self.triage_provider_id or self.editor_provider_id or fallback
-        editor = self.editor_provider_id or self.triage_provider_id or fallback
-        return triage, editor
+        """Resolve primary (triage_provider_id, editor_provider_id) with mutual fallback."""
+        triage_chain, editor_chain = self.resolve_provider_chains(fallback_provider_id)
+        return (
+            triage_chain[0] if triage_chain else None,
+            editor_chain[0] if editor_chain else None,
+        )

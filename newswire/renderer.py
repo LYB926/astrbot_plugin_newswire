@@ -27,9 +27,12 @@ from .models import BriefingDocument, BriefingRecord
 logger = logging.getLogger(__name__)
 
 # Bump when visual layout changes so cached briefing images regenerate cleanly.
-TEMPLATE_VERSION = "v8-light-noto-inline"
+TEMPLATE_VERSION = "v9-light-noto-gfonts"
 
-_NOTO_FONT_CSS_ENDPOINT = "https://fonts.loli.net/css2"
+_NOTO_FONT_CSS_ENDPOINTS: tuple[str, ...] = (
+    "https://fonts.googleapis.com/css2",
+    "https://fonts.loli.net/css2",
+)
 _FONT_FACE_BLOCK_RE = re.compile(r"@font-face\s*\{([^}]+)\}", re.IGNORECASE)
 _FONT_WEIGHT_RE = re.compile(r"font-weight\s*:\s*(\d+)", re.IGNORECASE)
 _FONT_URL_RE = re.compile(r"url\(\s*['\"]?(https://[^)'\"\s]+)['\"]?\s*\)", re.IGNORECASE)
@@ -717,89 +720,131 @@ def collect_briefing_characters(
     return "".join(unique[:_MAX_SUBSET_CHARS])
 
 
+async def _fetch_noto_subset_from_endpoint(
+    http: httpx.AsyncClient,
+    endpoint: str,
+    subset: str,
+) -> str:
+    """Fetch and base64-inline valid WOFF2 Noto Sans SC rules from one CSS2 endpoint."""
+    css_url = (
+        f"{endpoint}?family=Noto+Sans+SC:wght@400;700"
+        f"&display=block&text={quote(subset, safe='')}"
+    )
+    resp = await http.get(css_url)
+    if resp.status_code != 200 or not resp.text:
+        logger.warning("[newswire] 获取 Noto Sans SC 子集字体失败 (%s): HTTP %s", endpoint, resp.status_code)
+        return ""
+
+    # Group weights by font URL so variable fonts (same URL for 400 & 700) are only downloaded
+    # and base64-inlined once with a weight range (halving HTML payload size).
+    url_to_weights: dict[str, list[int]] = {}
+    seen_weights: set[int] = set()
+    for block in _FONT_FACE_BLOCK_RE.findall(resp.text):
+        w_match = _FONT_WEIGHT_RE.search(block)
+        u_match = _FONT_URL_RE.search(block)
+        if not w_match or not u_match:
+            continue
+        weight = int(w_match.group(1))
+        if weight in seen_weights:
+            continue
+        seen_weights.add(weight)
+        url_to_weights.setdefault(u_match.group(1), []).append(weight)
+
+    if not url_to_weights:
+        return ""
+
+    async def _download_woff2(url: str, weights: list[int]) -> str | None:
+        try:
+            fresp = await http.get(url)
+            if fresp.status_code != 200:
+                return None
+            raw = fresp.content
+            if not raw or len(raw) > _MAX_FONT_BYTES or raw[:4] != b"wOF2":
+                return None
+            b64 = base64.b64encode(raw).decode("ascii")
+            ordered = sorted(weights)
+            weight_decl = f"{ordered[0]} {ordered[-1]}" if len(ordered) > 1 else str(ordered[0])
+            return (
+                "@font-face {\n"
+                "  font-family: 'Noto Sans SC';\n"
+                "  font-style: normal;\n"
+                f"  font-weight: {weight_decl};\n"
+                "  font-display: block;\n"
+                f"  src: url(data:font/woff2;base64,{b64}) format('woff2');\n"
+                "}"
+            )
+        except Exception:
+            return None
+
+    rules = await asyncio.gather(
+        *(_download_woff2(url, weights) for url, weights in url_to_weights.items())
+    )
+    return "\n".join(r for r in rules if r)
+
+
 async def inline_noto_font_css(
     record: BriefingRecord,
     *,
     briefing_title: str = "RSS新闻专线",
+    proxy_url: str = "",
     timeout: float = 10.0,
     client: httpx.AsyncClient | None = None,
+    proxy_client: httpx.AsyncClient | None = None,
 ) -> str:
     """Fetch a compact character-subsetted Noto Sans SC (400 & 700) and inline it as base64 WOFF2.
 
-    This eliminates remote T2I network fetches during Playwright rendering, preventing
-    ``render deadline exceeded`` timeouts while guaranteeing crisp Noto Sans SC typography.
-    Returns an empty string on any network failure so rendering degrades gracefully.
+    Tries Google Fonts directly first, then via ``proxy_url`` if configured, and finally falls back
+    to the ``fonts.loli.net`` mirror. Rejects non-WOFF2 payloads (e.g. broken mirror stubs).
+    Returns an empty string on failure so rendering degrades gracefully to system fonts.
     """
     subset = collect_briefing_characters(record, briefing_title=briefing_title)
     if not subset:
         return ""
 
-    css_url = (
-        f"{_NOTO_FONT_CSS_ENDPOINT}?family=Noto+Sans+SC:wght@400;700"
-        f"&display=block&text={quote(subset, safe='')}"
-    )
     font_headers = {
         "User-Agent": DEFAULT_HEADERS["User-Agent"],
         "Accept": "text/css,*/*;q=0.1",
     }
-    own_client = client is None
-    http = client or httpx.AsyncClient(
+    own_direct = client is None
+    direct_http = client or httpx.AsyncClient(
         headers=font_headers,
         timeout=timeout,
         follow_redirects=True,
         trust_env=False,
     )
+    own_proxy = proxy_client is None and bool(proxy_url.strip())
+    proxy_http = proxy_client
+    if own_proxy:
+        proxy_http = httpx.AsyncClient(
+            headers=font_headers,
+            timeout=timeout,
+            proxy=proxy_url.strip(),
+            follow_redirects=True,
+            trust_env=False,
+        )
+
+    attempts: list[tuple[str, httpx.AsyncClient, str]] = [
+        ("google-direct", direct_http, _NOTO_FONT_CSS_ENDPOINTS[0]),
+    ]
+    if proxy_http is not None:
+        attempts.append(("google-proxy", proxy_http, _NOTO_FONT_CSS_ENDPOINTS[0]))
+    for mirror_endpoint in _NOTO_FONT_CSS_ENDPOINTS[1:]:
+        attempts.append(("mirror-direct", direct_http, mirror_endpoint))
+
     try:
-        resp = await http.get(css_url)
-        if resp.status_code != 200 or not resp.text:
-            logger.warning("[newswire] 获取 Noto Sans SC 子集字体失败: HTTP %s", resp.status_code)
-            return ""
-
-        targets: list[tuple[str, str]] = []
-        seen_weights: set[str] = set()
-        for block in _FONT_FACE_BLOCK_RE.findall(resp.text):
-            w_match = _FONT_WEIGHT_RE.search(block)
-            u_match = _FONT_URL_RE.search(block)
-            if not w_match or not u_match:
-                continue
-            weight = w_match.group(1)
-            if weight in seen_weights:
-                continue
-            seen_weights.add(weight)
-            targets.append((weight, u_match.group(1)))
-
-        if not targets:
-            return ""
-
-        async def _download_woff2(weight: str, url: str) -> str | None:
+        for label, http, endpoint in attempts:
             try:
-                fresp = await http.get(url)
-                if fresp.status_code != 200:
-                    return None
-                raw = fresp.content
-                if not raw or len(raw) > _MAX_FONT_BYTES or raw[:4] != b"wOF2":
-                    return None
-                b64 = base64.b64encode(raw).decode("ascii")
-                return (
-                    "@font-face {\n"
-                    "  font-family: 'Noto Sans SC';\n"
-                    "  font-style: normal;\n"
-                    f"  font-weight: {weight};\n"
-                    "  font-display: block;\n"
-                    f"  src: url(data:font/woff2;base64,{b64}) format('woff2');\n"
-                    "}"
-                )
-            except Exception:
-                return None
-
-        rules = await asyncio.gather(*(_download_woff2(w, u) for w, u in targets))
-        return "\n".join(r for r in rules if r)
-    except Exception as exc:
-        logger.warning("[newswire] 内联 Noto Sans SC 子集字体失败，将回退系统字体: %s", exc)
+                css = await _fetch_noto_subset_from_endpoint(http, endpoint, subset)
+                if css:
+                    return css
+            except Exception as exc:
+                logger.warning("[newswire] 内联 Noto Sans SC 失败 (%s): %s", label, exc)
         return ""
     finally:
-        if own_client:
-            await http.aclose()
+        if own_direct:
+            await direct_http.aclose()
+        if own_proxy and proxy_http is not None:
+            await proxy_http.aclose()
 
 
 def build_render_context(
